@@ -25,61 +25,115 @@ module uart_apb #(
     localparam logic [4:0] ADDR_CTRL    = 5'h10;
     localparam logic [4:0] ADDR_ID      = 5'h14;
     localparam logic [31:0] ID_VALUE    = 32'h5541_0002;   // "UA" v2
+    localparam int          CW          = $clog2(FIFO_DEPTH + 1);
 
-    // ---- Internal registers ----
-    logic [7:0]  tx_data_reg;
-    logic [7:0]  rx_data_reg;
-    logic        tx_busy;
-    logic        rx_valid;
-    logic [15:0] baud_div;
-    logic [3:0]  ctrl_lo;        // [0] RX_IE [1] TX_IE [2] ERR_IE [3] LOOPBACK
-    logic [4:0]  ctrl_thresh;    // RX_THRESH
-
-    logic        apb_write;
-    logic        apb_read;
-    logic        start_tx;
-    logic        baud_tick;
-
+    // ---- APB decode ----
+    logic apb_write, apb_read;
     assign apb_write = PSEL && PENABLE && PWRITE;
     assign apb_read  = PSEL && PENABLE && !PWRITE;
     assign PREADY    = 1'b1;     // no wait states
     assign irq       = 1'b0;     // Stage 4
 
-    // ---- Write logic ----
+    // ---- Configuration registers ----
+    logic [15:0] baud_div;
+    logic [3:0]  ctrl_lo;        // [0] RX_IE [1] TX_IE [2] ERR_IE [3] LOOPBACK
+    logic [4:0]  ctrl_thresh;    // RX_THRESH
+
+    // ---- Sticky error flags (write 1 to clear via STATUS) ----
+    logic rx_ovr, tx_ovf;
+
+    // ---- TX path: APB -> TX FIFO -> uart_tx ----
+    logic          tx_push, tx_pop, tx_full, tx_empty;
+    logic [7:0]    tx_dout, tx_data_reg;
+    logic [CW-1:0] tx_count;
+    logic          start_tx, tx_busy, tx_idle;
+
+    assign tx_push = apb_write && (PADDR == ADDR_TXDATA);          // FIFO ignores it when full
+    // Start the next byte when there is one and the shifter is free. The !start_tx term
+    // matters: uart_tx raises tx_busy one cycle AFTER it sees start_tx.
+    assign tx_pop  = !tx_empty && !tx_busy && !start_tx;
+    assign tx_idle = tx_empty && !tx_busy && !start_tx;
+
+    sync_fifo #(.WIDTH(8), .DEPTH(FIFO_DEPTH)) u_tx_fifo (
+        .clk(PCLK), .rst_n(PRESETn),
+        .push(tx_push), .din(PWDATA[7:0]),
+        .pop(tx_pop),   .dout(tx_dout),
+        .full(tx_full), .empty(tx_empty), .count(tx_count)
+    );
+
+    // ---- RX path: uart_rx -> RX FIFO -> APB ----
+    logic          rx_valid, rx_pop, rx_full, rx_empty;
+    logic [7:0]    rx_data_reg, rx_dout;
+    logic [CW-1:0] rx_count;
+
+    assign rx_pop = apb_read && (PADDR == ADDR_RXDATA) && !rx_empty;
+
+    sync_fifo #(.WIDTH(8), .DEPTH(FIFO_DEPTH)) u_rx_fifo (
+        .clk(PCLK), .rst_n(PRESETn),
+        .push(rx_valid), .din(rx_data_reg),                           // rx_valid is a 1-cycle pulse
+        .pop(rx_pop),    .dout(rx_dout),
+        .full(rx_full),  .empty(rx_empty), .count(rx_count)
+    );
+
+    // ---- Registers ----
     always_ff @(posedge PCLK or negedge PRESETn) begin
         if (!PRESETn) begin
-            tx_data_reg <= 8'h0;
             baud_div    <= 16'(DEFAULT_DIV);
             ctrl_lo     <= 4'h0;
             ctrl_thresh <= 5'h0;
+            rx_ovr      <= 1'b0;
+            tx_ovf      <= 1'b0;
             start_tx    <= 1'b0;
+            tx_data_reg <= 8'h0;
         end else begin
+            // TX: move one byte from the FIFO into the shifter
             start_tx <= 1'b0;
+            if (tx_pop) begin
+                tx_data_reg <= tx_dout;
+                start_tx    <= 1'b1;
+            end
+
+            // Sticky errors: set by hardware ...
+            if (tx_push && tx_full)  tx_ovf <= 1'b1;
+            if (rx_valid && rx_full) rx_ovr <= 1'b1;
+
+            // ... cleared by software (W1C), and normal register writes
             if (apb_write) begin
                 case (PADDR)
-                    ADDR_TXDATA: begin
-                        tx_data_reg <= PWDATA[7:0];
-                        start_tx    <= 1'b1;       // Stage 2: becomes a TX FIFO push
+                    ADDR_STATUS: begin
+                        if (PWDATA[4]) rx_ovr <= 1'b0;
+                        if (PWDATA[5]) tx_ovf <= 1'b0;
                     end
                     ADDR_BAUDDIV: baud_div <= PWDATA[15:0];
                     ADDR_CTRL: begin
                         ctrl_lo     <= PWDATA[3:0];
                         ctrl_thresh <= PWDATA[12:8];
                     end
-                    default: ;                     // RXDATA, STATUS, ID: no write effect (yet)
+                    default: ;     // TXDATA handled by the FIFO; RXDATA/ID read-only
                 endcase
             end
         end
     end
 
-    // ---- Read logic ----
+    // ---- Read mux ----
+    logic [31:0] status;
+    assign status = {8'h0, 8'(tx_count), 8'(rx_count),
+                     1'b0,          // [7]
+                     1'b0,          // [6] FRAME_ERR (Stage 3)
+                     tx_ovf,        // [5]
+                     rx_ovr,        // [4]
+                     tx_idle,       // [3]
+                     tx_full,       // [2]
+                     !rx_empty,     // [1] RX_AVAIL
+                     tx_busy};      // [0]
+
     always_comb begin
         PRDATA = 32'h0;
         if (apb_read) begin
             case (PADDR)
                 ADDR_TXDATA:  PRDATA = 32'h0;
-                ADDR_RXDATA:  PRDATA = {24'h0, rx_data_reg};          // Stage 2: FIFO pop
-                ADDR_STATUS:  PRDATA = {28'h0, !tx_busy, 1'b0, rx_valid, tx_busy};
+                ADDR_RXDATA:  PRDATA = rx_empty ? 32'h8000_0000 : {24'h0, rx_dout};
+                ADDR_STATUS:  PRDATA = status;
                 ADDR_BAUDDIV: PRDATA = {16'h0, baud_div};
                 ADDR_CTRL:    PRDATA = {19'h0, ctrl_thresh, 4'h0, ctrl_lo};
                 ADDR_ID:      PRDATA = ID_VALUE;
@@ -88,7 +142,9 @@ module uart_apb #(
         end
     end
 
-    // ---- Baud rate generator ----
+    // ---- Baud generator and serial cores (unchanged from v1) ----
+    logic baud_tick;
+
     baud_gen u_baud_gen (
         .clk       (PCLK),
         .rst_n     (PRESETn),
@@ -96,7 +152,6 @@ module uart_apb #(
         .baud_tick (baud_tick)
     );
 
-    // ---- UART TX core ----
     uart_tx u_uart_tx (
         .clk       (PCLK),
         .rst_n     (PRESETn),
@@ -107,7 +162,6 @@ module uart_apb #(
         .tx_busy   (tx_busy)
     );
 
-    // ---- UART RX core ----
     uart_rx u_uart_rx (
         .clk       (PCLK),
         .rst_n     (PRESETn),
