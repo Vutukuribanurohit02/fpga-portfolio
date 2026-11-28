@@ -32,7 +32,6 @@ module uart_apb #(
     assign apb_write = PSEL && PENABLE && PWRITE;
     assign apb_read  = PSEL && PENABLE && !PWRITE;
     assign PREADY    = 1'b1;     // no wait states
-    assign irq       = 1'b0;     // Stage 4
 
     // ---- Configuration registers ----
     logic [15:0] baud_div;
@@ -40,13 +39,18 @@ module uart_apb #(
     logic [4:0]  ctrl_thresh;    // RX_THRESH
 
     // ---- Sticky error flags (write 1 to clear via STATUS) ----
-    logic rx_ovr, tx_ovf;
+    logic rx_ovr, tx_ovf, ferr;
+
+    // ---- CTRL fields ----
+    logic rx_ie, tx_ie, err_ie, loopback;
+    assign {loopback, err_ie, tx_ie, rx_ie} = ctrl_lo;
 
     // ---- TX path: APB -> TX FIFO -> uart_tx ----
     logic          tx_push, tx_pop, tx_full, tx_empty;
     logic [7:0]    tx_dout, tx_data_reg;
     logic [CW-1:0] tx_count;
     logic          start_tx, tx_busy, tx_idle;
+    logic          tx_line;                                         // uart_tx output before the pin mux
 
     assign tx_push = apb_write && (PADDR == ADDR_TXDATA);          // FIFO ignores it when full
     // Start the next byte when there is one and the shifter is free. The !start_tx term
@@ -62,7 +66,8 @@ module uart_apb #(
     );
 
     // ---- RX path: uart_rx -> RX FIFO -> APB ----
-    logic          rx_valid, rx_pop, rx_full, rx_empty;
+    logic          rx_valid, rx_pop, rx_full, rx_empty, rx_frame_err;
+    logic          rx_line;                                         // uart_rx input after the loopback mux
     logic [7:0]    rx_data_reg, rx_dout;
     logic [CW-1:0] rx_count;
 
@@ -83,6 +88,7 @@ module uart_apb #(
             ctrl_thresh <= 5'h0;
             rx_ovr      <= 1'b0;
             tx_ovf      <= 1'b0;
+            ferr        <= 1'b0;
             start_tx    <= 1'b0;
             tx_data_reg <= 8'h0;
         end else begin
@@ -96,6 +102,7 @@ module uart_apb #(
             // Sticky errors: set by hardware ...
             if (tx_push && tx_full)  tx_ovf <= 1'b1;
             if (rx_valid && rx_full) rx_ovr <= 1'b1;
+            if (rx_frame_err)        ferr   <= 1'b1;
 
             // ... cleared by software (W1C), and normal register writes
             if (apb_write) begin
@@ -103,6 +110,7 @@ module uart_apb #(
                     ADDR_STATUS: begin
                         if (PWDATA[4]) rx_ovr <= 1'b0;
                         if (PWDATA[5]) tx_ovf <= 1'b0;
+                        if (PWDATA[6]) ferr   <= 1'b0;
                     end
                     ADDR_BAUDDIV: baud_div <= PWDATA[15:0];
                     ADDR_CTRL: begin
@@ -115,11 +123,22 @@ module uart_apb #(
         end
     end
 
+    // ---- Interrupt (level): RX at/above threshold, TX fully idle, any sticky error ----
+    logic [CW-1:0] rx_thresh_eff;
+    assign rx_thresh_eff = (ctrl_thresh == 5'd0) ? CW'(1) : CW'(ctrl_thresh);
+    assign irq = (rx_ie  && (rx_count >= rx_thresh_eff))
+              || (tx_ie  && tx_idle)
+              || (err_ie && (rx_ovr || tx_ovf || ferr));
+
+    // ---- Loopback: TX feeds RX inside the block, pin held idle, external rx ignored ----
+    assign tx      = loopback ? 1'b1    : tx_line;
+    assign rx_line = loopback ? tx_line : rx;
+
     // ---- Read mux ----
     logic [31:0] status;
     assign status = {8'h0, 8'(tx_count), 8'(rx_count),
                      1'b0,          // [7]
-                     1'b0,          // [6] FRAME_ERR (Stage 3)
+                     ferr,          // [6] FRAME_ERR
                      tx_ovf,        // [5]
                      rx_ovr,        // [4]
                      tx_idle,       // [3]
@@ -142,7 +161,7 @@ module uart_apb #(
         end
     end
 
-    // ---- Baud generator and serial cores (unchanged from v1) ----
+    // ---- Baud generator and serial cores ----
     logic baud_tick;
 
     baud_gen u_baud_gen (
@@ -158,7 +177,7 @@ module uart_apb #(
         .baud_tick (baud_tick),
         .tx_data   (tx_data_reg),
         .start_tx  (start_tx),
-        .tx        (tx),
+        .tx        (tx_line),
         .tx_busy   (tx_busy)
     );
 
@@ -166,9 +185,10 @@ module uart_apb #(
         .clk       (PCLK),
         .rst_n     (PRESETn),
         .baud_tick (baud_tick),
-        .rx        (rx),
+        .rx        (rx_line),
         .rx_data   (rx_data_reg),
-        .rx_valid  (rx_valid)
+        .rx_valid  (rx_valid),
+        .frame_err (rx_frame_err)
     );
 
 endmodule
