@@ -41,7 +41,7 @@ module nexys_uart_top (
     uart_apb u_uart_apb (
         .PCLK     (CLK100MHZ),
         .PRESETn  (CPU_RESETN),
-        .PADDR    (SW[3:0]),
+        .PADDR    ({1'b0, SW[3:0]}),   // v2 uses 5-bit offsets
         .PWRITE   (SW[15]),
         .PSEL     (psel_r),
         .PENABLE  (penable_r),
@@ -49,7 +49,8 @@ module nexys_uart_top (
         .PRDATA   (prdata),
         .PREADY   (pready),
         .tx       (JA1),
-        .rx       (JA2)
+        .rx       (JA2),
+        .irq      ()                   // not used by the switch/LED demo
     );
 
     assign LED = prdata[15:0]; // shows read data / status on LEDs

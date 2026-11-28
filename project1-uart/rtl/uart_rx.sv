@@ -4,7 +4,8 @@ module uart_rx (
     input  logic       baud_tick,   // 16x oversampled tick from baud_gen
     input  logic       rx,          // serial input line
     output logic [7:0] rx_data,
-    output logic       rx_valid     // pulses high for 1 cycle when a byte is ready
+    output logic       rx_valid,    // pulses high for 1 cycle when a byte is ready
+    output logic       frame_err    // pulses high for 1 cycle when the stop bit is sampled low (v2)
 );
 
     typedef enum logic [1:0] {
@@ -39,8 +40,10 @@ module uart_rx (
             shift_reg  <= 8'h0;
             rx_data    <= 8'h0;
             rx_valid   <= 1'b0;
+            frame_err  <= 1'b0;
         end else begin
-            rx_valid <= 1'b0; // default: pulse low unless a byte completes this cycle
+            rx_valid  <= 1'b0; // default: pulse low unless a byte completes this cycle
+            frame_err <= 1'b0;
 
             case (state)
 
@@ -96,8 +99,9 @@ module uart_rx (
                             if (rx_sync1 == 1'b1) begin
                                 rx_data  <= shift_reg;
                                 rx_valid <= 1'b1; // valid byte received
+                            end else begin
+                                frame_err <= 1'b1; // v2: report it instead of dropping silently
                             end
-                            // if stop bit is wrong, silently drop (could add error flag later)
                             tick_count <= tick_count + 1'b1;
                         end else if (tick_count == 4'd15) begin
                             tick_count <= 4'h0;
